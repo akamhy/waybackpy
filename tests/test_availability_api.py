@@ -1,13 +1,16 @@
+import json
 import random
 import string
 from datetime import datetime, timedelta
 
 import pytest
+import requests
 
 from waybackpy.availability_api import WaybackMachineAvailabilityAPI
 from waybackpy.exceptions import (
     ArchiveNotInAvailabilityAPIResponse,
     InvalidJSONInAvailabilityAPIResponse,
+    TooManyRequestsError,
 )
 
 now = datetime.utcnow()
@@ -111,3 +114,35 @@ def test_no_call_timestamp() -> None:
         url=f"https://{rndstr(30)}.in", user_agent=user_agent
     )
     assert datetime.max == availability_api.timestamp()
+
+
+def test_rate_limited_availability_call_raises_too_many_requests(monkeypatch):
+    """A 429 must not be reported as invalid JSON.
+
+    archive.org answers a throttled availability call with an HTML error page.
+    Parsing that as JSON fails, and the resulting
+    InvalidJSONInAvailabilityAPIResponse tells the caller their data is
+    malformed when in fact they were rate limited — so they look for a parsing
+    bug rather than backing off. The Save API already raises
+    TooManyRequestsError for this; see issue #131.
+    """
+
+    class ThrottledResponse:
+        status_code = 429
+        text = (
+            "<html><head><title>429 Too Many Requests</title></head>"
+            "<body><h1>Too Many Requests</h1></body></html>"
+        )
+        headers = {"Retry-After": "120"}
+
+        def json(self):
+            raise json.decoder.JSONDecodeError("Expecting value", self.text, 0)
+
+    availability_api = WaybackMachineAvailabilityAPI(url, user_agent)
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: ThrottledResponse())
+
+    with pytest.raises(TooManyRequestsError) as exc_info:
+        availability_api.newest()
+
+    assert "429" in str(exc_info.value)
+    assert "120" in str(exc_info.value)
