@@ -31,6 +31,7 @@ from requests.models import Response
 from .exceptions import (
     ArchiveNotInAvailabilityAPIResponse,
     InvalidJSONInAvailabilityAPIResponse,
+    TooManyRequestsError,
 )
 from .utils import (
     DEFAULT_USER_AGENT,
@@ -107,6 +108,20 @@ class WaybackMachineAvailabilityAPI:
         )
         self.last_api_call_unix_time = int(time.time())
         self.tries += 1
+
+        # A throttled availability call comes back as an HTML error page, so
+        # without this check the .json() below fails and the caller is told the
+        # response was invalid JSON — which sends them looking for a parsing
+        # bug instead of backing off. The Save API already raises here; see
+        # issue #131 for the same fix on that side.
+        if self.response is not None and self.response.status_code == 429:
+            retry_after = self.response.headers.get("Retry-After", "not set")
+            raise TooManyRequestsError(
+                "The Wayback Machine availability API rate limited this "
+                f"request (HTTP 429). Retry-After: {retry_after}. "
+                "Increase api_call_time_gap or wait before retrying."
+            )
+
         try:
             self.json = None if self.response is None else self.response.json()
         except json.decoder.JSONDecodeError as json_decode_error:
